@@ -138,7 +138,7 @@ func TestQuotedMemberEscapes(t *testing.T) {
 		{
 			name:     "recursive descent to escaped key",
 			doc:      `{"x": {"b\n": 1}, "y": {"b\n": 2}}`,
-			path:     `$.."b\u000A"`,
+			path:     `$**."b\u000A"`,
 			expected: `[1, 2]`,
 		},
 		{
@@ -184,9 +184,9 @@ func TestQuotedMemberEscapes(t *testing.T) {
 			expected: `[1, 2]`,
 		},
 		{
-			name:     "quoted asterisk key followed by double-dot scan",
+			name:     "quoted asterisk key followed by double-asterisk scan",
 			doc:      `{"*": {"x": {"a": 1}, "y": {"a": 2}}}`,
-			path:     `$."*"..a`,
+			path:     `$."*"**.a`,
 			expected: `[1, 2]`,
 		},
 		{

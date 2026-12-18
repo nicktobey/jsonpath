@@ -86,6 +86,32 @@ func (c *Compiled) String() string {
 }
 
 func (c *Compiled) Lookup(obj interface{}) (interface{}, error) {
+	if hasMulti, multiRecursive := c.hasMultiStep(); hasMulti {
+		nodes, err := evalMulti([]evalNode{{val: obj}}, c.steps, obj, multiRecursive)
+		if err != nil {
+			return nil, err
+		}
+		if len(nodes) == 0 {
+			return nil, ErrKeyError.New(c.path)
+		}
+		res := make([]interface{}, 0, len(nodes))
+		if multiRecursive {
+			seen := make(map[string]struct{}, len(nodes))
+			for _, n := range nodes {
+				if _, dup := seen[n.path]; dup {
+					continue
+				}
+				seen[n.path] = struct{}{}
+				res = append(res, n.val)
+			}
+		} else {
+			for _, n := range nodes {
+				res = append(res, n.val)
+			}
+		}
+		return res, nil
+	}
+
 	var err error
 	for _, s := range c.steps {
 		// "key", "idx", "range", "filter", "scan"
@@ -183,6 +209,333 @@ func (c *Compiled) Lookup(obj interface{}) (interface{}, error) {
 	return obj, nil
 }
 
+type evalNode struct {
+	val  interface{}
+	path string
+}
+
+func (c *Compiled) hasMultiStep() (hasMulti bool, multiRecursive bool) {
+	recursiveCount := 0
+	for _, s := range c.steps {
+		switch s.op {
+		case "recursive":
+			hasMulti = true
+			recursiveCount++
+		case "scan":
+			hasMulti = true
+		}
+	}
+	return hasMulti, recursiveCount > 1
+}
+
+func childKeyPath(parent, key string, track bool) string {
+	if !track {
+		return ""
+	}
+	return parent + "\xff" + key
+}
+
+func childIdxPath(parent string, idx int, track bool) string {
+	if !track {
+		return ""
+	}
+	return parent + "\xfe" + strconv.Itoa(idx)
+}
+
+func sortedMapKeys(m map[string]interface{}) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) < len(keys[j])
+		}
+		return keys[i] < keys[j]
+	})
+	return keys
+}
+
+func sortReflectKeys(keys []reflect.Value) {
+	sort.Slice(keys, func(i, j int) bool {
+		ki, kj := keys[i].String(), keys[j].String()
+		if len(ki) != len(kj) {
+			return len(ki) < len(kj)
+		}
+		return ki < kj
+	})
+}
+
+func getMapKey(obj interface{}, key string) (interface{}, bool) {
+	if obj == nil {
+		return nil, false
+	}
+	if jsonMap, ok := obj.(map[string]interface{}); ok {
+		val, exists := jsonMap[key]
+		return val, exists
+	}
+	rv := reflect.ValueOf(obj)
+	if rv.Kind() != reflect.Map {
+		return nil, false
+	}
+	for _, kv := range rv.MapKeys() {
+		if kv.String() == key {
+			return rv.MapIndex(kv).Interface(), true
+		}
+	}
+	return nil, false
+}
+
+func walkDescendants(n evalNode, trackPath bool, visit func(evalNode)) {
+	visit(n)
+	if n.val == nil {
+		return
+	}
+	switch reflect.TypeOf(n.val).Kind() {
+	case reflect.Map:
+		if jsonMap, ok := n.val.(map[string]interface{}); ok {
+			for _, k := range sortedMapKeys(jsonMap) {
+				walkDescendants(evalNode{
+					val:  jsonMap[k],
+					path: childKeyPath(n.path, k, trackPath),
+				}, trackPath, visit)
+			}
+			return
+		}
+		rv := reflect.ValueOf(n.val)
+		keys := rv.MapKeys()
+		sortReflectKeys(keys)
+		for _, kv := range keys {
+			k := kv.String()
+			walkDescendants(evalNode{
+				val:  rv.MapIndex(kv).Interface(),
+				path: childKeyPath(n.path, k, trackPath),
+			}, trackPath, visit)
+		}
+	case reflect.Slice:
+		rv := reflect.ValueOf(n.val)
+		for i := 0; i < rv.Len(); i++ {
+			walkDescendants(evalNode{
+				val:  rv.Index(i).Interface(),
+				path: childIdxPath(n.path, i, trackPath),
+			}, trackPath, visit)
+		}
+	}
+}
+
+func evalMulti(nodes []evalNode, steps []step, root interface{}, trackPath bool) ([]evalNode, error) {
+	if len(steps) == 0 || len(nodes) == 0 {
+		return nodes, nil
+	}
+	s := steps[0]
+	rest := steps[1:]
+
+	switch s.op {
+	case "key":
+		var next []evalNode
+		for _, n := range nodes {
+			if val, ok := getMapKey(n.val, s.key); ok {
+				next = append(next, evalNode{
+					val:  val,
+					path: childKeyPath(n.path, s.key, trackPath),
+				})
+			}
+		}
+		return evalMulti(next, rest, root, trackPath)
+
+	case "scan":
+		var next []evalNode
+		for _, n := range nodes {
+			if n.val == nil {
+				continue
+			}
+			if jsonMap, ok := n.val.(map[string]interface{}); ok {
+				for _, k := range sortedMapKeys(jsonMap) {
+					next = append(next, evalNode{
+						val:  jsonMap[k],
+						path: childKeyPath(n.path, k, trackPath),
+					})
+				}
+				continue
+			}
+			rv := reflect.ValueOf(n.val)
+			if rv.Kind() != reflect.Map {
+				continue
+			}
+			keys := rv.MapKeys()
+			sortReflectKeys(keys)
+			for _, kv := range keys {
+				k := kv.String()
+				next = append(next, evalNode{
+					val:  rv.MapIndex(kv).Interface(),
+					path: childKeyPath(n.path, k, trackPath),
+				})
+			}
+		}
+		return evalMulti(next, rest, root, trackPath)
+
+	case "idx":
+		args, ok := s.args.([]int)
+		if !ok {
+			return nil, nil
+		}
+		if len(args) == 0 {
+			return nil, fmt.Errorf("cannot index on empty slice")
+		}
+		var next []evalNode
+		for _, n := range nodes {
+			cur := n
+			if len(s.key) > 0 {
+				val, found := getMapKey(cur.val, s.key)
+				if !found {
+					continue
+				}
+				cur = evalNode{val: val, path: childKeyPath(cur.path, s.key, trackPath)}
+			}
+			if cur.val == nil {
+				continue
+			}
+			rv := reflect.ValueOf(cur.val)
+			if rv.Kind() != reflect.Slice {
+				continue
+			}
+			length := rv.Len()
+			for _, idx := range args {
+				resolved := idx
+				if resolved < 0 {
+					resolved = length + resolved
+				}
+				if resolved < 0 || resolved >= length {
+					continue
+				}
+				next = append(next, evalNode{
+					val:  rv.Index(resolved).Interface(),
+					path: childIdxPath(cur.path, resolved, trackPath),
+				})
+			}
+		}
+		return evalMulti(next, rest, root, trackPath)
+
+	case "wildcard":
+		var next []evalNode
+		for _, n := range nodes {
+			cur := n
+			if len(s.key) > 0 {
+				val, found := getMapKey(cur.val, s.key)
+				if !found {
+					continue
+				}
+				cur = evalNode{val: val, path: childKeyPath(cur.path, s.key, trackPath)}
+			}
+			if cur.val == nil {
+				continue
+			}
+			rv := reflect.ValueOf(cur.val)
+			if rv.Kind() != reflect.Slice {
+				continue
+			}
+			for i := 0; i < rv.Len(); i++ {
+				next = append(next, evalNode{
+					val:  rv.Index(i).Interface(),
+					path: childIdxPath(cur.path, i, trackPath),
+				})
+			}
+		}
+		return evalMulti(next, rest, root, trackPath)
+
+	case "range":
+		argsv, ok := s.args.([2]interface{})
+		if !ok {
+			return nil, fmt.Errorf("range args length should be 2")
+		}
+		var next []evalNode
+		for _, n := range nodes {
+			cur := n
+			if len(s.key) > 0 {
+				val, found := getMapKey(cur.val, s.key)
+				if !found {
+					continue
+				}
+				cur = evalNode{val: val, path: childKeyPath(cur.path, s.key, trackPath)}
+			}
+			if cur.val == nil {
+				continue
+			}
+			sliced, err := get_range(cur.val, argsv[0], argsv[1])
+			if err != nil {
+				continue
+			}
+			rv := reflect.ValueOf(sliced)
+			startIdx := 0
+			if fv, ok := argsv[0].(int); ok {
+				if fv < 0 {
+					startIdx = reflect.ValueOf(cur.val).Len() + fv
+				} else {
+					startIdx = fv
+				}
+			}
+			for i := 0; i < rv.Len(); i++ {
+				next = append(next, evalNode{
+					val:  rv.Index(i).Interface(),
+					path: childIdxPath(cur.path, startIdx+i, trackPath),
+				})
+			}
+		}
+		return evalMulti(next, rest, root, trackPath)
+
+	case "filter":
+		var next []evalNode
+		for _, n := range nodes {
+			cur := n
+			if len(s.key) > 0 {
+				val, found := getMapKey(cur.val, s.key)
+				if !found {
+					continue
+				}
+				cur = evalNode{val: val, path: childKeyPath(cur.path, s.key, trackPath)}
+			}
+			if cur.val == nil {
+				continue
+			}
+			filtered, err := get_filtered(cur.val, root, s.args.(string))
+			if err != nil {
+				continue
+			}
+			for i, elem := range filtered {
+				next = append(next, evalNode{
+					val:  elem,
+					path: childIdxPath(cur.path, i, trackPath),
+				})
+			}
+		}
+		return evalMulti(next, rest, root, trackPath)
+
+	case "recursive":
+		var results []evalNode
+		var evalErr error
+		for _, n := range nodes {
+			walkDescendants(n, trackPath, func(desc evalNode) {
+				if evalErr != nil {
+					return
+				}
+				matched, err := evalMulti([]evalNode{desc}, rest, root, trackPath)
+				if err != nil {
+					evalErr = err
+					return
+				}
+				results = append(results, matched...)
+			})
+			if evalErr != nil {
+				return nil, evalErr
+			}
+		}
+		return results, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported jsonpath operation: %s", s.op)
+	}
+}
+
 type rawToken struct {
 	value  string
 	quoted bool
@@ -252,8 +605,11 @@ func tokenizeRaw(query string) ([]rawToken, error) {
 			if err != nil {
 				return nil, err
 			}
-			if j+1 < len(query) && query[j+1] != '.' && query[j+1] != '[' {
-				return nil, fmt.Errorf("unexpected character %q after quoted member name", query[j+1])
+			if j+1 < len(query) {
+				next := query[j+1]
+				if next != '.' && next != '[' && !(next == '*' && j+2 < len(query) && query[j+2] == '*') {
+					return nil, fmt.Errorf("unexpected character %q after quoted member name", next)
+				}
 			}
 			tokens = append(tokens, rawToken{value: unescaped, quoted: true})
 			tokenBuf = tokenBuf[:0]
@@ -261,16 +617,54 @@ func tokenizeRaw(query string) ([]rawToken, error) {
 			continue
 		}
 
+		if c == '*' {
+			if len(tokenBuf) == 1 && tokenBuf[0] == '.' {
+				// Member wildcard '.*': cannot be followed by another '*' ($.** or $.***).
+				if i+1 < len(query) && query[i+1] == '*' {
+					if i+2 < len(query) && query[i+2] == '*' {
+						return nil, fmt.Errorf("path may not contain '***'")
+					}
+					return nil, fmt.Errorf("unexpected '**' after '.'")
+				}
+				if i+1 < len(query) && query[i+1] != '.' && query[i+1] != '[' {
+					return nil, fmt.Errorf("unexpected character %q after '*'", query[i+1])
+				}
+				tokens = append(tokens, rawToken{value: "*"})
+				tokenBuf = tokenBuf[:0]
+				continue
+			}
+
+			// Otherwise '*' is only valid as the '**' recursive wildcard leg.
+			if i+1 >= len(query) || query[i+1] != '*' {
+				return nil, fmt.Errorf("unexpected '*' in path")
+			}
+			if i+2 < len(query) && query[i+2] == '*' {
+				return nil, fmt.Errorf("path may not contain '***'")
+			}
+			if i+2 >= len(query) {
+				return nil, fmt.Errorf("path may not end in '**'")
+			}
+			if query[i+2] != '.' && query[i+2] != '[' {
+				return nil, fmt.Errorf("expected '.' or '[' after '**'")
+			}
+			if len(tokenBuf) > 0 {
+				tok := tokenBuf
+				if tok[0] == '.' {
+					tok = tok[1:]
+				}
+				tokens = append(tokens, rawToken{value: string(tok)})
+				tokenBuf = tokenBuf[:0]
+			}
+			tokens = append(tokens, rawToken{value: "**"})
+			i++ // consume second '*'
+			continue
+		}
+
 		tokenBuf = append(tokenBuf, c)
 		if len(tokenBuf) == 1 && tokenBuf[0] == '.' {
 			continue
 		} else if len(tokenBuf) == 2 && tokenBuf[0] == '.' && tokenBuf[1] == '.' {
-			last := tokens[len(tokens)-1]
-			if last.quoted || last.value != "*" {
-				tokens = append(tokens, rawToken{value: "*"})
-			}
-			tokenBuf = tokenBuf[:1]
-			continue
+			return nil, fmt.Errorf("unexpected '..' in path")
 		} else if c == '[' {
 			inBracket = true
 			continue
@@ -291,21 +685,13 @@ func tokenizeRaw(query string) ([]rawToken, error) {
 		if tok[0] == '.' {
 			tok = tok[1:]
 		}
-		tokStr := string(tok)
-		if tokStr != "*" {
-			tokens = append(tokens, rawToken{value: tokStr})
-		} else {
-			last := tokens[len(tokens)-1]
-			if last.quoted || last.value != "*" {
-				tokens = append(tokens, rawToken{value: tokStr})
-			}
-		}
+		tokens = append(tokens, rawToken{value: string(tok)})
 	}
 	return tokens, nil
 }
 
 /*
-op: "root", "key", "idx", "range", "filter", "scan"
+op: "root", "key", "idx", "range", "filter", "scan", "recursive"
 */
 func parse_token(token string) (op string, key string, args interface{}, err error) {
 	if token == "$" {
@@ -313,6 +699,9 @@ func parse_token(token string) (op string, key string, args interface{}, err err
 	}
 	if token == "*" {
 		return "scan", "*", nil, nil
+	}
+	if token == "**" {
+		return "recursive", "**", nil, nil
 	}
 
 	bracket_idx := strings.Index(token, "[")
