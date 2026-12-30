@@ -1088,6 +1088,128 @@ func TestLookupNoAutoWrap(t *testing.T) {
 	assert.Equal(t, []interface{}{1.0, 2.0}, got)
 }
 
+func TestLookupWithPaths(t *testing.T) {
+	var doc interface{}
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"a": {"x": "hit"},
+		"b": [{"x": "hit"}, {"y": "miss"}],
+		"a.b": {"k": "v1"},
+		"": {"k": "v2"},
+		"q\"u\\n\n\u0001": "special"
+	}`), &doc))
+
+	tests := []struct {
+		name string
+		doc  interface{}
+		path string
+		want []PathMatch
+	}{
+		{
+			name: "root",
+			doc:  "abc",
+			path: "$",
+			want: []PathMatch{{Path: "$", Value: "abc"}},
+		},
+		{
+			name: "concrete member and index",
+			doc:  doc,
+			path: "$.b[0].x",
+			want: []PathMatch{{Path: "$.b[0].x", Value: "hit"}},
+		},
+		{
+			name: "last index resolves to concrete index",
+			doc:  doc,
+			path: "$.b[last].y",
+			want: []PathMatch{{Path: "$.b[1].y", Value: "miss"}},
+		},
+		{
+			name: "auto-wrap does not append [0]",
+			doc:  map[string]interface{}{"a": "hello"},
+			path: "$.a[0]",
+			want: []PathMatch{{Path: "$.a", Value: "hello"}},
+		},
+		{
+			name: "ellipsis matching object and array descendants",
+			doc:  doc,
+			path: "$**.x",
+			want: []PathMatch{
+				{Path: "$.a.x", Value: "hit"},
+				{Path: "$.b[0].x", Value: "hit"},
+			},
+		},
+		{
+			name: "array wildcard and index",
+			doc:  []interface{}{[]interface{}{map[string]interface{}{"k": "one"}}, []interface{}{map[string]interface{}{"k": "two"}}},
+			path: "$[*][0].k",
+			want: []PathMatch{
+				{Path: "$[0][0].k", Value: "one"},
+				{Path: "$[1][0].k", Value: "two"},
+			},
+		},
+		{
+			name: "array range terminal",
+			doc:  []interface{}{"a", "b", "c"},
+			path: "$[0 to 1]",
+			want: []PathMatch{
+				{Path: "$[0]", Value: "a"},
+				{Path: "$[1]", Value: "b"},
+			},
+		},
+		{
+			name: "quoted keys formatting",
+			doc:  doc,
+			path: "$**.k",
+			want: []PathMatch{
+				{Path: `$."".k`, Value: "v2"},
+				{Path: `$."a.b".k`, Value: "v1"},
+			},
+		},
+		{
+			name: "escaped special characters in key",
+			doc:  doc,
+			path: `$."q\"u\\n\n\u0001"`,
+			want: []PathMatch{
+				{Path: `$."q\"u\\n\n\u0001"`, Value: "special"},
+			},
+		},
+		{
+			name: "multi-ellipsis deduplication",
+			doc:  map[string]interface{}{"a": map[string]interface{}{"a": map[string]interface{}{"b": "v"}}},
+			path: "$**.a**.b",
+			want: []PathMatch{
+				{Path: "$.a.a.b", Value: "v"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := MustCompile(tc.path)
+			got, err := c.LookupWithPaths(tc.doc)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	// Verify uvarint indices >= 254 (whose bytes contain 0xFE/0xFF) decode cleanly.
+	big := make([]interface{}, 260)
+	big[254] = "idx254"
+	big[255] = "idx255"
+	c := MustCompile("$[254 to 255]")
+	got, err := c.LookupWithPaths(big)
+	require.NoError(t, err)
+	assert.Equal(t, []PathMatch{
+		{Path: "$[254]", Value: "idx254"},
+		{Path: "$[255]", Value: "idx255"},
+	}, got)
+
+	// Missing path returns ErrKeyError.
+	c = MustCompile("$.missing")
+	got, err = c.LookupWithPaths(doc)
+	assert.Nil(t, got)
+	assert.True(t, ErrKeyError.Is(err))
+}
+
 func BenchmarkJsonPathLookupCompiled(b *testing.B) {
 	c, err := Compile("$.store.book[0].price")
 	if err != nil {

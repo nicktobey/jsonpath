@@ -12,6 +12,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -144,6 +145,32 @@ func (c *Compiled) LookupNoAutoWrap(obj interface{}) (interface{}, error) {
 	return c.lookupMulti(obj, false)
 }
 
+// PathMatch pairs a matched value with its canonical concrete MySQL JSON path
+// in the document (for example, "$.a[1].x" or `$."a.b"`).
+type PathMatch struct {
+	Path  string
+	Value interface{}
+}
+
+// LookupWithPaths evaluates the compiled MySQL JSON path against obj and
+// returns every matched value paired with its canonical concrete MySQL JSON
+// path in the document. If the path matches no values, LookupWithPaths returns
+// nil and an ErrKeyError.
+func (c *Compiled) LookupWithPaths(obj interface{}) ([]PathMatch, error) {
+	st := evalState{
+		legs:               c.legs,
+		canMatchDuplicates: c.canMatchDuplicates,
+		hasMultiEllipsis:   c.hasMultiEllipsis,
+		firstEllipsisIdx:   c.firstEllipsisIdx,
+		trackPaths:         true,
+	}
+	st.eval(obj, 0)
+	if len(st.pathMatches) == 0 {
+		return nil, ErrKeyError.New(c.path)
+	}
+	return st.pathMatches, nil
+}
+
 func (c *Compiled) lookupSingle(obj interface{}, autoWrap bool) (interface{}, error) {
 	cur := obj
 	for _, leg := range c.legs {
@@ -168,16 +195,19 @@ func (c *Compiled) lookupSingle(obj interface{}, autoWrap bool) (interface{}, er
 }
 
 // evalState holds the current state machine while a lookup is running.
-// locBuf is only used when canMatchDuplicates is true, and holds a compact representation
-// of the current location in the document, used in seen (for final deduplication) and
-// visited (for memoizing intermediate multi-ellipsis states).
+// locBuf is used when canMatchDuplicates or trackPaths is true, and holds a compact
+// representation of the current location in the document, used in seen (for final
+// deduplication), visited (for memoizing intermediate multi-ellipsis states), and
+// formatting concrete paths for LookupWithPaths.
 type evalState struct {
 	legs               []pathLeg
 	canMatchDuplicates bool
 	hasMultiEllipsis   bool
 	firstEllipsisIdx   int
 	noAutoWrap         bool
+	trackPaths         bool
 	results            []interface{}
+	pathMatches        []PathMatch
 	seen               map[string]struct{}
 	visited            []map[string]struct{}
 	locBuf             []byte
@@ -208,7 +238,7 @@ const (
 // pushMemberLoc appends a member key to locBuf and returns the original length so it can be popped later.
 func (st *evalState) pushMemberLoc(key string) int {
 	mark := len(st.locBuf)
-	if st.canMatchDuplicates {
+	if st.canMatchDuplicates || st.trackPaths {
 		st.locBuf = append(st.locBuf, locTagMember)
 		st.locBuf = append(st.locBuf, key...)
 	}
@@ -218,7 +248,7 @@ func (st *evalState) pushMemberLoc(key string) int {
 // pushArrayLoc appends an array index to locBuf and returns the original length so it can be popped later.
 func (st *evalState) pushArrayLoc(idx int) int {
 	mark := len(st.locBuf)
-	if st.canMatchDuplicates {
+	if st.canMatchDuplicates || st.trackPaths {
 		st.locBuf = append(st.locBuf, locTagArray)
 		st.locBuf = binary.AppendUvarint(st.locBuf, uint64(idx))
 	}
@@ -227,7 +257,7 @@ func (st *evalState) pushArrayLoc(idx int) int {
 
 // popLoc undoes a push by truncating locBuf to a previous offset.
 func (st *evalState) popLoc(mark int) {
-	if st.canMatchDuplicates {
+	if st.canMatchDuplicates || st.trackPaths {
 		st.locBuf = st.locBuf[:mark]
 	}
 }
@@ -242,7 +272,83 @@ func (st *evalState) recordMatch(val interface{}) {
 		}
 		st.seen[string(st.locBuf)] = struct{}{}
 	}
+	if st.trackPaths {
+		st.pathMatches = append(st.pathMatches, PathMatch{
+			Path:  formatLocBuf(st.locBuf),
+			Value: val,
+		})
+		return
+	}
 	st.results = append(st.results, val)
+}
+
+func formatLocBuf(locBuf []byte) string {
+	var sb strings.Builder
+	sb.Grow(1 + len(locBuf))
+	sb.WriteByte('$')
+	for i := 0; i < len(locBuf); {
+		switch locBuf[i] {
+		case locTagMember:
+			i++
+			start := i
+			for i < len(locBuf) && locBuf[i] != locTagMember && locBuf[i] != locTagArray {
+				i++
+			}
+			key := string(locBuf[start:i])
+			sb.WriteByte('.')
+			if isECMAScriptIdentifier(key) {
+				sb.WriteString(key)
+			} else {
+				appendQuotedJSONString(&sb, key)
+			}
+		case locTagArray:
+			i++
+			idx, n := binary.Uvarint(locBuf[i:])
+			if n <= 0 {
+				return sb.String()
+			}
+			i += n
+			sb.WriteByte('[')
+			sb.WriteString(strconv.FormatUint(idx, 10))
+			sb.WriteByte(']')
+		default:
+			i++
+		}
+	}
+	return sb.String()
+}
+
+func appendQuotedJSONString(sb *strings.Builder, s string) {
+	const hexDigits = "0123456789abcdef"
+	sb.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		switch b {
+		case '"':
+			sb.WriteString(`\"`)
+		case '\\':
+			sb.WriteString(`\\`)
+		case '\b':
+			sb.WriteString(`\b`)
+		case '\f':
+			sb.WriteString(`\f`)
+		case '\n':
+			sb.WriteString(`\n`)
+		case '\r':
+			sb.WriteString(`\r`)
+		case '\t':
+			sb.WriteString(`\t`)
+		default:
+			if b < 0x20 {
+				sb.WriteString(`\u00`)
+				sb.WriteByte(hexDigits[b>>4])
+				sb.WriteByte(hexDigits[b&0x0F])
+			} else {
+				sb.WriteByte(b)
+			}
+		}
+	}
+	sb.WriteByte('"')
 }
 
 func (st *evalState) eval(cur interface{}, legIdx int) {
@@ -300,7 +406,7 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 	case legArrayWildcard:
 		// Per MySQL spec (WL#9831), [*] does NOT auto-wrap non-arrays.
 		if s, ok := cur.([]interface{}); ok {
-			if nextIdx == len(st.legs) && !st.canMatchDuplicates {
+			if nextIdx == len(st.legs) && !st.canMatchDuplicates && !st.trackPaths {
 				st.results = append(st.results, s...)
 				return
 			}
@@ -313,7 +419,7 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 		}
 		if rv, ok := reflectSliceOrArray(cur); ok {
 			n := rv.Len()
-			if nextIdx == len(st.legs) && !st.canMatchDuplicates {
+			if nextIdx == len(st.legs) && !st.canMatchDuplicates && !st.trackPaths {
 				if n > 0 {
 					st.results = slices.Grow(st.results, n)
 					for i := 0; i < n; i++ {
@@ -335,7 +441,7 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 			if !ok {
 				return
 			}
-			if nextIdx == len(st.legs) && !st.canMatchDuplicates {
+			if nextIdx == len(st.legs) && !st.canMatchDuplicates && !st.trackPaths {
 				st.results = append(st.results, s[start:end+1]...)
 				return
 			}
@@ -351,7 +457,7 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 			if !ok {
 				return
 			}
-			if nextIdx == len(st.legs) && !st.canMatchDuplicates {
+			if nextIdx == len(st.legs) && !st.canMatchDuplicates && !st.trackPaths {
 				st.results = slices.Grow(st.results, end-start+1)
 				for i := start; i <= end; i++ {
 					st.results = append(st.results, rv.Index(i).Interface())
