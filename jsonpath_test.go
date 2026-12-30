@@ -354,6 +354,8 @@ func TestMySQLUnquotedUnicodeEscapesAndIdentifiers(t *testing.T) {
 		"a\u200Db": 10.0, // ZWJ
 		"\u2160":   11.0, // Roman numeral one (Nl)
 		"a\u0660":  12.0, // Arabic-Indic digit zero (Nd)
+		"a\u20ac":  13.0, // Euro sign (Sc, accepted by MySQL utf8mb4_bin my_isalpha)
+		"\u20ac":   14.0,
 	}
 
 	tests := []struct {
@@ -375,6 +377,9 @@ func TestMySQLUnquotedUnicodeEscapesAndIdentifiers(t *testing.T) {
 		{`$.\u2160`, 11.0},
 		{"$.\u2160", 11.0},
 		{`$.a\u0660`, 12.0},
+		{"$.a\u20ac", 13.0},
+		{`$.a\u20ac`, 13.0},
+		{"$.\u20ac", 14.0},
 	}
 
 	for _, tc := range tests {

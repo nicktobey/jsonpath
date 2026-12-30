@@ -1065,8 +1065,21 @@ func isASCIIIdentPart(b byte) bool {
 	return ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z') || ('0' <= b && b <= '9') || b == '_' || b == '$'
 }
 
+// isMySQLUTF8MB4Alpha mirrors MySQL's is_letter() in sql-common/json_path.cc,
+// which rejects combining marks in U+0300..U+036F and otherwise delegates to
+// my_isalpha(&my_charset_utf8mb4_bin, char(codepoint)). That table marks ASCII
+// letters and bytes 0x80..0xFE as alphabetic, so non-letter Unicode characters
+// such as '€' (U+20AC, low byte 0xAC) are accepted in unquoted member names.
+func isMySQLUTF8MB4Alpha(r rune) bool {
+	if r >= 0x0300 && r <= 0x036F {
+		return false
+	}
+	b := byte(r)
+	return ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z') || (b >= 0x80 && b <= 0xFE)
+}
+
 func isECMAScriptIdentStart(r rune) bool {
-	return unicode.IsLetter(r) || unicode.Is(unicode.Nl, r)
+	return unicode.IsLetter(r) || unicode.Is(unicode.Nl, r) || isMySQLUTF8MB4Alpha(r)
 }
 
 func isECMAScriptIdentPart(r rune) bool {
@@ -1076,6 +1089,7 @@ func isECMAScriptIdentPart(r rune) bool {
 		unicode.Is(unicode.Mn, r) ||
 		unicode.Is(unicode.Mc, r) ||
 		unicode.Is(unicode.Pc, r) ||
+		isMySQLUTF8MB4Alpha(r) ||
 		r == 0x200C || // <ZWNJ>
 		r == 0x200D // <ZWJ>
 }
