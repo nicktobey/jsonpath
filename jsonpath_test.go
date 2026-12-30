@@ -1022,6 +1022,72 @@ func TestMemberWildcardFollowedByEllipsis(t *testing.T) {
 	assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError, got %v", err)
 }
 
+func TestCanMatchMultiple(t *testing.T) {
+	tests := []struct {
+		path string
+		want bool
+	}{
+		{"$", false},
+		{"$.a", false},
+		{"$.a[0].b", false},
+		{"$[last]", false},
+		{"$[last-1]", false},
+		{"$.*", true},
+		{"$[*]", true},
+		{"$[0 to 0]", true},
+		{"$[0 to 1]", true},
+		{"$[last-1 to last]", true},
+		{"$**.a", true},
+		{"$.***.a", true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			c, err := Compile(tc.path)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, c.CanMatchMultiple())
+		})
+	}
+}
+
+func TestLookupNoAutoWrap(t *testing.T) {
+	var obj, arr interface{}
+	require.NoError(t, json.Unmarshal([]byte(`{"a":{"b":1},"c":[{"d":2}]}`), &obj))
+	require.NoError(t, json.Unmarshal([]byte(`[{"x":1},{"x":2}]`), &arr))
+
+	// Non-array paths do NOT auto-wrap.
+	for _, p := range []string{"$[0]", "$[last]", "$.a[0]", "$.a[last]", "$[0 to 0]", "$.a[0 to 1]", "$**[0]"} {
+		t.Run("no_autowrap_"+p, func(t *testing.T) {
+			c := MustCompile(p)
+			got, err := c.LookupNoAutoWrap(obj)
+			if p == "$**[0]" {
+				// Matches only $.c[0], not the root object or $.a or $.a.b.
+				require.NoError(t, err)
+				assert.Equal(t, []interface{}{map[string]interface{}{"d": 2.0}}, got)
+				return
+			}
+			assert.Nil(t, got)
+			assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError for %s, got %v", p, err)
+		})
+	}
+
+	// Real arrays still index normally.
+	c := MustCompile("$.c[0]")
+	got, err := c.LookupNoAutoWrap(obj)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]interface{}{"d": 2.0}, got)
+
+	c = MustCompile("$[last].x")
+	got, err = c.LookupNoAutoWrap(arr)
+	require.NoError(t, err)
+	assert.Equal(t, 2.0, got)
+
+	c = MustCompile("$[0 to 1].x")
+	got, err = c.LookupNoAutoWrap(arr)
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{1.0, 2.0}, got)
+}
+
 func BenchmarkJsonPathLookupCompiled(b *testing.B) {
 	c, err := Compile("$.store.book[0].price")
 	if err != nil {

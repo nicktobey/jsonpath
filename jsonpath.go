@@ -113,6 +113,13 @@ func (c *Compiled) String() string {
 	return fmt.Sprintf("Compiled lookup: %s", c.path)
 }
 
+// CanMatchMultiple reports whether the compiled path contains a wildcard,
+// ellipsis, or array range leg (.*, [*], **, or [M to N]) that could match
+// multiple values in a document.
+func (c *Compiled) CanMatchMultiple() bool {
+	return c.canMatchMany
+}
+
 // Lookup evaluates the compiled MySQL JSON path against obj.
 //
 // If the path matches no values in obj, Lookup returns nil and an ErrKeyError.
@@ -122,12 +129,22 @@ func (c *Compiled) String() string {
 // Lookup returns all matched values in a []interface{}.
 func (c *Compiled) Lookup(obj interface{}) (interface{}, error) {
 	if !c.canMatchMany {
-		return c.lookupSingle(obj)
+		return c.lookupSingle(obj, true)
 	}
-	return c.lookupMulti(obj)
+	return c.lookupMulti(obj, true)
 }
 
-func (c *Compiled) lookupSingle(obj interface{}) (interface{}, error) {
+// LookupNoAutoWrap evaluates the compiled MySQL JSON path against obj without
+// auto-wrapping non-array values as single-element arrays (matching MySQL's
+// seek_no_autowrap behavior, e.g. in JSON_KEYS).
+func (c *Compiled) LookupNoAutoWrap(obj interface{}) (interface{}, error) {
+	if !c.canMatchMany {
+		return c.lookupSingle(obj, false)
+	}
+	return c.lookupMulti(obj, false)
+}
+
+func (c *Compiled) lookupSingle(obj interface{}, autoWrap bool) (interface{}, error) {
 	cur := obj
 	for _, leg := range c.legs {
 		switch leg.kind {
@@ -138,7 +155,7 @@ func (c *Compiled) lookupSingle(obj interface{}) (interface{}, error) {
 			}
 			cur = val
 		case legArrayIndex:
-			val, ok := lookupArrayIndex(cur, leg.start)
+			val, ok := lookupArrayIndex(cur, leg.start, autoWrap)
 			if !ok {
 				return nil, ErrKeyError.New(c.path)
 			}
@@ -159,18 +176,20 @@ type evalState struct {
 	canMatchDuplicates bool
 	hasMultiEllipsis   bool
 	firstEllipsisIdx   int
+	noAutoWrap         bool
 	results            []interface{}
 	seen               map[string]struct{}
 	visited            []map[string]struct{}
 	locBuf             []byte
 }
 
-func (c *Compiled) lookupMulti(obj interface{}) (interface{}, error) {
+func (c *Compiled) lookupMulti(obj interface{}, autoWrap bool) (interface{}, error) {
 	st := evalState{
 		legs:               c.legs,
 		canMatchDuplicates: c.canMatchDuplicates,
 		hasMultiEllipsis:   c.hasMultiEllipsis,
 		firstEllipsisIdx:   c.firstEllipsisIdx,
+		noAutoWrap:         !autoWrap,
 	}
 	st.eval(obj, 0)
 	if len(st.results) == 0 {
@@ -274,7 +293,7 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 			return
 		}
 		// Non-array auto-wraps as a single-element array: [0] and [last]/[last-0] match cur itself.
-		if leg.start.offset == 0 {
+		if !st.noAutoWrap && leg.start.offset == 0 {
 			st.eval(cur, nextIdx)
 		}
 
@@ -347,8 +366,10 @@ func (st *evalState) eval(cur interface{}, legIdx int) {
 			return
 		}
 		// Non-array auto-wraps as a single-element array (length 1).
-		if _, _, ok := resolveArrayRange(1, leg.start, leg.end); ok {
-			st.eval(cur, nextIdx)
+		if !st.noAutoWrap {
+			if _, _, ok := resolveArrayRange(1, leg.start, leg.end); ok {
+				st.eval(cur, nextIdx)
+			}
 		}
 
 	case legEllipsis:
@@ -452,7 +473,7 @@ func lookupMember(cur interface{}, key string) (interface{}, bool) {
 	return nil, false
 }
 
-func lookupArrayIndex(cur interface{}, idx arrayIndex) (interface{}, bool) {
+func lookupArrayIndex(cur interface{}, idx arrayIndex, autoWrap bool) (interface{}, bool) {
 	if s, ok := cur.([]interface{}); ok {
 		pos, ok := resolveArrayIndex(len(s), idx)
 		if !ok {
@@ -468,7 +489,7 @@ func lookupArrayIndex(cur interface{}, idx arrayIndex) (interface{}, bool) {
 		return rv.Index(pos).Interface(), true
 	}
 	// Non-array auto-wraps as a single-element array: [0] and [last]/[last-0] match cur.
-	if idx.offset == 0 {
+	if autoWrap && idx.offset == 0 {
 		return cur, true
 	}
 	return nil, false
