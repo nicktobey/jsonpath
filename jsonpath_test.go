@@ -219,7 +219,9 @@ func TestCompileInvalidPaths(t *testing.T) {
 		{"triple asterisk", "$***.a"},
 		{"quadruple asterisk", "$****.a"},
 		{"dot double asterisk", "$.**.a"},
-		{"dot triple asterisk", "$.***.a"},
+		{"dot double asterisk trailing", "$.**"},
+		{"dot triple asterisk trailing", "$.***"},
+		{"dot quadruple asterisk", "$.****.a"},
 		{"space inside ellipsis", "$* *.a"},
 		{"uppercase LAST", "$[LAST]"},
 		{"uppercase TO", "$[0 TO 1]"},
@@ -998,6 +1000,26 @@ func TestTerminalArrayWildcardAndRangeFastPath(t *testing.T) {
 	res, err = JsonPathLookup([]int{}, "$[*]")
 	assert.Nil(t, res)
 	assert.True(t, ErrKeyError.Is(err))
+}
+
+func TestMemberWildcardFollowedByEllipsis(t *testing.T) {
+	// MySQL parses $.***.a as [.*, **, .a].
+	var doc1, doc2, doc3 interface{}
+	require.NoError(t, json.Unmarshal([]byte(`{"b":{"x":{"a":99}}}`), &doc1))
+	require.NoError(t, json.Unmarshal([]byte(`{"b":{"a":99}}`), &doc2))
+	require.NoError(t, json.Unmarshal([]byte(`{"a":99}`), &doc3))
+
+	got, err := JsonPathLookup(doc1, "$.***.a")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{99.0}, got)
+
+	got, err = JsonPathLookup(doc2, "$.***.a")
+	require.NoError(t, err)
+	assert.Equal(t, []interface{}{99.0}, got)
+
+	got, err = JsonPathLookup(doc3, "$.***.a")
+	assert.Nil(t, got)
+	assert.True(t, ErrKeyError.Is(err), "expected ErrKeyError, got %v", err)
 }
 
 func BenchmarkJsonPathLookupCompiled(b *testing.B) {

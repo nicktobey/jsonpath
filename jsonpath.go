@@ -680,10 +680,6 @@ func (p *parser) parseMemberLeg() (pathLeg, error) {
 
 	if p.src[p.pos] == '*' {
 		p.pos++
-		// Reject .** and .*** (MySQL forbids *** and a single * after .*).
-		if p.pos < len(p.src) && p.src[p.pos] == '*' {
-			return pathLeg{}, fmt.Errorf("Invalid JSON path expression. Unexpected '*' at character %d of %s", p.pos, p.src)
-		}
 		return pathLeg{kind: legMemberWildcard}, nil
 	}
 
